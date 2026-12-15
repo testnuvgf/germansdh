@@ -14,7 +14,8 @@
 //           DEEPL_KEY    (optional, recommended: DeepL translation; otherwise Google's free web endpoint is used)
 //           AZURE_TRANSLATOR_KEY, AZURE_TRANSLATOR_REGION (optional backup translator, free 2M characters/month)
 //           MYMEMORY_EMAIL (optional: any e-mail, raises the free MyMemory backup to ~50,000 characters/day)
-//           SECOND_LANG  (default "en"; any 2-letter code, "ar" keeps the right-to-left handling)
+//           SECOND_LANGS (default "en:3,ar:2": second languages in the list and how many entries each gets, 0-5;
+//                        "ar" keeps the right-to-left handling). SECOND_LANG only changes the first language of that default.
 //           SECOND_MODE  (both | translate | files)
 //           WYZIE_KEY, SUBDL_KEY (optional extra sources)
 //           ADDON_SECRET (optional: puts every route under /<secret>/)
@@ -28,6 +29,7 @@
 //           PLAIN_OPTIONS (default 2, 0-5): how many normal non-SDH German subtitles are listed after the SDH ones, labelled "noSDH"
 //           MY_SUBS_REPO (optional): "user/repo": list your own transcripts (my-subtitles/<id>.srt) first as "My-transcript"
 //           SDH_CHECK=0 (optional): do not check that the German file really contains sound descriptions
+//           HIGHLIGHT=1 (or /s_hl1/ in the link): a German word and its translation get the same colour. HL_COLORS, HL_BUDGET_MS
 //           SECOND_COLOR, FONT_FACE, ALIGN_SECOND=0 (optional look & feel)
 //
 // Settings WITHOUT redeploying: put them in the install link, e.g.
@@ -43,16 +45,33 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const zlib = require("zlib");
 
-const UA = "NuvioSdhDe v2.13.0";
+const UA = "NuvioSdhDe v2.15.0";
 const API_DEFAULT = "https://api.opensubtitles.com/api/v1";
 const WYZIE_DEFAULT = "https://sub.wyzie.io";
 const SUBDL_API = "https://api.subdl.com/api/v1/subtitles";
 const SUBDL_DL = "https://dl.subdl.com";
 
 // ---- Settings you may want to change -------------------------------------
-const SECOND_LANG = (process.env.SECOND_LANG || "en").toLowerCase();
+// Second languages listed, in order, with how many entries each gets. SECOND_LANGS="en:3,ar:2" (default: SECOND_LANG with 3
+// entries, then Arabic with 2). The first language is the "primary" one: the noSDH and drift entries use it.
+function parsePlan() {
+  const first = (process.env.SECOND_LANG || "en").toLowerCase();
+  const src = process.env.SECOND_LANGS || `${first}:3${first === "ar" ? "" : ",ar:2"}`;
+  const out = [];
+  for (const part of src.split(/[,\s]+/).filter(Boolean)) {
+    const [l, n] = part.split(":");
+    const lang = String(l || "").toLowerCase();
+    if (!/^[a-z]{2}(-[a-z]{2,4})?$/.test(lang) || out.some((x) => x.lang === lang)) continue;
+    const count = n === undefined ? 3 : Math.min(5, Math.max(0, parseInt(n, 10) || 0));
+    out.push({ lang, count });
+  }
+  return out.length ? out : [{ lang: "en", count: 3 }];
+}
+const PLAN = parsePlan();
+const LANGS = PLAN.map((x) => x.lang);
+const SECOND_LANG = LANGS[0];          // primary second language
+const isRtlLang = (l) => ["ar", "he", "fa", "ur"].includes(l);
 const SECOND_MODE = ["both", "files"].includes(process.env.SECOND_MODE) ? process.env.SECOND_MODE : "translate";
-const RTL = ["ar", "he", "fa", "ur"].includes(SECOND_LANG);
 const DUAL_OPTIONS = 3;            // how many dual choices to list
 const FALLBACK_FILES = 2;          // extra second-language files tried when the first one fails to download or does not fit
 const GOOD_FIT = 0.45;             // a real file this well aligned with the German is accepted immediately
@@ -70,7 +89,7 @@ const OTHER_SOURCE_PENALTY = 10;   // Wyzie / SubDL files carry no ratings, so t
 const SYNC_OFFSET_MS = Number(process.env.SYNC_OFFSET_MS) || 0;
 // Stretch all times (drift that grows over the film): 25 -> 23.976 fps = 1.04271, 23.976 -> 25 = 0.95904.
 const SYNC_RATIO = Number(process.env.SYNC_RATIO) || 1;
-const CACHE_V = "21";              // bump to force players/CDN to re-fetch subtitle files
+const CACHE_V = "23";              // bump to force players/CDN to re-fetch subtitle files
 const LEAD_MS = process.env.LEAD_MS === undefined ? 350 : Number(process.env.LEAD_MS) || 0;   // show each cue this much BEFORE its start
 const LINE_MAX = Number(process.env.LINE_MAX) || 84;   // one line per language up to this many characters (about 95 % of the picture width); longer ones are broken in two. Lower it if your player wraps lines early.
 // a cue of at most this many words that continues the previous (unfinished) sentence is merged into it; 0 = off
@@ -91,18 +110,23 @@ const DEFAULT_CFG = {
   sdh: process.env.KEEP_SDH === "0" ? 0 : 1,
   split: process.env.SPLIT === undefined ? 2 : Math.min(2, Math.max(0, Math.round(Number(process.env.SPLIT)) || 0)),
   sdhcheck: process.env.SDH_CHECK === "0" ? 0 : 1,
+  // hl=1: a German word and its translation get the same colour (needs one extra translation of every distinct German word)
+  hl: process.env.HIGHLIGHT === "1" ? 1 : 0,
+  lang: 0,   // index into LANGS: which second language THIS request is about (the install link never sets it; entries do)
   // plain = how many NORMAL (non-SDH) German subtitles are listed after the SDH ones, labelled "noSDH" (0 = none)
   plain: process.env.PLAIN_OPTIONS === undefined ? 2 : Math.min(5, Math.max(0, Math.round(Number(process.env.PLAIN_OPTIONS)) || 0))
 };
 const CFG_LIMITS = {
   read: [0, 300], min: [0, 8000], max: [1000, 20000], lead: [0, 2000],
   off: [-60000, 60000], ratio: [0.9, 1.1], pad: [0, 3000], bridge: [0, 3000],
-  sdh: [0, 1], split: [0, 2], sdhcheck: [0, 1], plain: [0, 5]
+  sdh: [0, 1], split: [0, 2], sdhcheck: [0, 1], plain: [0, 5], hl: [0, 1], lang: [0, LANGS.length - 1]
 };
 // A file name that says SDH / HoH / hearing impaired (used when a source cannot tell us the flag).
 const SDH_NAME = /(^|[^a-z0-9])(sdh|hoh|hearing[ ._-]?impaired)([^a-z0-9]|$)/i;
 const cfgStore = new AsyncLocalStorage();
 const currentCfg = () => cfgStore.getStore() || DEFAULT_CFG;
+const curLang = () => LANGS[currentCfg().lang] || LANGS[0];   // second language of the request being served
+const rtl = () => isRtlLang(curLang());
 const CFG_SEG = /^s_[a-z0-9_.-]+$/i;
 function parseCfgSeg(seg) {
   const over = {};
@@ -124,9 +148,9 @@ const wyzieBase = process.env.WYZIE_BASE || WYZIE_DEFAULT;
 
 const MANIFEST = {
   id: "community.opensubtitles.sdh.de",
-  version: "2.13.0",
-  name: "German SDH + English (dual)",
-  description: "German SDH (spoken words) on top, English underneath, in one subtitle. Sources: OpenSubtitles, Wyzie, SubDL.",
+  version: "2.15.0",
+  name: `German SDH + ${LANGS.map((l) => l.toUpperCase()).join("/")} (dual)`,
+  description: `German SDH (spoken words) on top, ${LANGS.map((l) => l.toUpperCase()).join(" or ")} underneath, in one subtitle. Sources: OpenSubtitles, Wyzie, SubDL.`,
   resources: ["subtitles"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
@@ -872,15 +896,15 @@ function fixRtlLine(line) {
 
 // The second-language lines of one cue (spoken words only).
 function secondBlock(text) {
-  const lines = layoutLines(cleanLines(text.replace(/<[^>]+>/g, ""), !RTL));
-  return lines.map((l) => (RTL ? fixRtlLine(l) : styled(l.trim(), SECOND_COLOR))).filter(Boolean).join("\n");
+  const lines = layoutLines(cleanLines(text.replace(/<[^>]+>/g, ""), !rtl()));
+  return lines.map((l) => (rtl() ? fixRtlLine(l) : styled(l.trim(), SECOND_COLOR))).filter(Boolean).join("\n");
 }
 
 // German lines of a dual cue. With a right-to-left second language an LRM at both ends keeps the final "." and the
 // leading "-" on the correct side even if the player lays the whole cue out right-to-left. With English: plain text.
 function germanBlock(text) {
   return layoutLines(text.split("\n"))
-    .map((l) => styled(RTL ? `\u200E${l.replace(BIDI, "")}\u200E` : l.replace(BIDI, ""), ""))
+    .map((l) => styled(rtl() ? `\u200E${l.replace(BIDI, "")}\u200E` : l.replace(BIDI, ""), ""))
     .join("\n");
 }
 
@@ -1008,7 +1032,7 @@ async function pool(items, limit, fn) {
 async function deeplChunk(chunk) {
   const key = process.env.DEEPL_KEY;
   const host = key.endsWith(":fx") ? "https://api-free.deepl.com" : "https://api.deepl.com";
-  const target = SECOND_LANG === "en" ? "EN-US" : SECOND_LANG.toUpperCase();
+  const target = curLang() === "en" ? "EN-US" : curLang().toUpperCase();
   const r = await fetch(`${host}/v2/translate`, {
     method: "POST",
     headers: { Authorization: `DeepL-Auth-Key ${key}`, "Content-Type": "application/json", "User-Agent": UA },
@@ -1021,7 +1045,7 @@ async function deeplChunk(chunk) {
 }
 
 async function googleRaw(lines) {
-  const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=${SECOND_LANG}&dt=t`, {
+  const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=${curLang()}&dt=t`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0" },
     body: "q=" + encodeURIComponent(lines.join("\n")),
@@ -1043,7 +1067,7 @@ async function googleChunk(chunk) {
 // A translator that fails is skipped for a few minutes, so a blocked one does not slow every request down.
 // Microsoft Azure Translator (official, free tier F0 = 2,000,000 characters/month): AZURE_TRANSLATOR_KEY + AZURE_TRANSLATOR_REGION
 async function azureChunk(chunk) {
-  const to = SECOND_LANG === "zh" ? "zh-Hans" : SECOND_LANG;
+  const to = curLang() === "zh" ? "zh-Hans" : curLang();
   const r = await fetch(`https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&from=de&to=${encodeURIComponent(to)}`, {
     method: "POST",
     headers: {
@@ -1062,7 +1086,7 @@ async function myMemoryChunk(chunk) {
   return pool(chunk, 4, async (t) => {
     // MYMEMORY_EMAIL (any e-mail) raises the free limit from about 5,000 to 50,000 characters per day
     const mail = process.env.MYMEMORY_EMAIL ? `&de=${encodeURIComponent(process.env.MYMEMORY_EMAIL)}` : "";
-    const r = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(t.slice(0, 450))}&langpair=de|${SECOND_LANG}${mail}`, {
+    const r = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(t.slice(0, 450))}&langpair=de|${curLang()}${mail}`, {
       headers: { "User-Agent": UA }, signal: AbortSignal.timeout(10000)
     });
     if (!r.ok) throw new Error(`mymemory failed: ${r.status}`);
@@ -1092,7 +1116,7 @@ async function translateChunk(lines) {
       return r;
     } catch (e) {
       trLast[p.name] = String((e && e.message) || e).slice(0, 160);
-      trBad[p.name] = Date.now() + 3 * 60 * 1000;
+      trBad[p.name] = Date.now() + (Number(process.env.TR_SKIP_SECONDS) || 180) * 1000;   // skipped for 3 minutes by default
       console.error(`translator ${p.name} failed:`, trLast[p.name]);
     }
   }
@@ -1177,7 +1201,7 @@ const trCache = new Map();   // German ref -> translated text per German cue (in
 
 // Translated text for every German cue, or null when translating failed.
 async function getTranslations(deRef, de) {
-  const cacheId = `${deRef}|${currentCfg().split}|${currentCfg().sdh}`;
+  const cacheId = `${deRef}|${currentCfg().split}|${currentCfg().sdh}|${curLang()}`;
   if (trCache.has(cacheId)) return trCache.get(cacheId);
   const units = translationPlan(de);
   let tr;
@@ -1196,11 +1220,107 @@ async function getTranslations(deRef, de) {
   return second;
 }
 
+// ===== Word colours: a German word and its translation in the same colour ==================================
+// How it works: every distinct German content word is translated ON ITS OWN (same translators as the sentences, results kept in
+// memory), then each cue looks for that word in the translated sentence. A word found there gets a colour on both sides.
+// Function words ("der", "ist", "the", ...) are skipped, at most one colour per word and 6 colours per cue.
+const HL_PALETTE = (process.env.HL_COLORS || "#FFD54F,#4FC3F7,#81C784,#F48FB1,#CE93D8,#FF8A65").split(",").map((x) => x.trim()).filter(Boolean);
+const HL_BUDGET_MS = Number(process.env.HL_BUDGET_MS) || 6000;   // longest wait for the word lookups of ONE request
+const HL_MAX_WORDS = Number(process.env.HL_MAX_WORDS) || 2500;   // most new words looked up per request (the rest on later requests)
+const WORD_RE = /[\p{L}\p{M}]+(?:['\u2019-][\p{L}\p{M}]+)*/gu;
+const wordSet = (s) => new Set(s.split(" "));
+const DE_STOP = wordSet("der die das den dem des ein eine einen einem einer eines und oder aber doch denn weil dass ob wenn als wie was wer wo wann warum ich du er sie es wir ihr mich dich ihn uns euch mir dir ihm ihnen ist sind war waren bin bist seid sein hat habe haben hatte hatten wird werden wurde wurden kann k\u00F6nnen muss m\u00FCssen soll sollen will wollen nicht kein keine auch noch schon nur mal ja nein hier da dort dann nun mit von zu bei aus nach vor f\u00FCr auf an in im am um \u00FCber unter durch gegen ohne bis zum zur vom beim ins sehr so mehr mein dein sein ihre unser euer");
+const EN_STOP = wordSet("the a an and or but if so than that this these those is are was were be been being am i you he she it we they me him her us them my your his its our their to of in on at for with from by as not no do does did have has had will would can could should just very there here what who how why when where which");
+const AR_STOP = wordSet("\u0641\u064A \u0645\u0646 \u0639\u0644\u0649 \u0627\u0644\u0649 \u0639\u0646 \u0645\u0639 \u0647\u0630\u0627 \u0647\u0630\u0647 \u0630\u0644\u0643 \u0647\u0648 \u0647\u064A \u0627\u0646\u0627 \u0627\u0646\u062A \u0646\u062D\u0646 \u0647\u0645 \u0643\u0627\u0646 \u0645\u0627 \u0644\u0627 \u0644\u0645 \u0644\u0646 \u0627\u0646 \u062B\u0645 \u0642\u062F \u0643\u0644 \u0644\u0643\u0646");
+const normAr = (w) => w.replace(/[\u064B-\u065F\u0670\u0640]/g, "").replace(/[\u0623\u0625\u0622]/g, "\u0627").replace(/\u0649/g, "\u064A");
+function stemOf(lang, w) {
+  let x = w.toLowerCase();
+  if (lang === "ar") {
+    x = normAr(x);
+    for (const p of ["\u0648\u0627\u0644", "\u0641\u0627\u0644", "\u0628\u0627\u0644", "\u0643\u0627\u0644", "\u0644\u0644", "\u0627\u0644", "\u0648", "\u0641", "\u0628", "\u0644", "\u0643"]) {
+      if (x.startsWith(p) && x.length - p.length >= 3) { x = x.slice(p.length); break; }
+    }
+    for (const sfx of ["\u0647\u0627", "\u0647\u0645", "\u0646\u0627", "\u0627\u062A", "\u0648\u0646", "\u064A\u0646", "\u0647"]) {
+      if (x.endsWith(sfx) && x.length - sfx.length >= 3) { x = x.slice(0, -sfx.length); break; }
+    }
+    return x;
+  }
+  if (x.length > 4) x = lang === "en" ? x.replace(/(ing|ed|es|s|ly)$/, "") : x.replace(/(es|s|x)$/, "");
+  return x;
+}
+const isStopWord = (lang, w) => {
+  const x = lang === "ar" ? stemOf("ar", w) : w.toLowerCase();
+  return lang === "en" ? EN_STOP.has(x) : lang === "ar" ? AR_STOP.has(x) || AR_STOP.has(normAr(w)) : false;
+};
+const deWords = (text) => [...plain(text).matchAll(WORD_RE)].map((m) => m[0]).filter((w) => w.length >= 3 && !DE_STOP.has(w.toLowerCase()));
+
+const wordCache = new Map();   // `${lang}|${german word, lower case}` -> Set of stems of its translation
+const stemSet = (lang, str) => new Set([...String(str).matchAll(WORD_RE)].map((m) => m[0]).filter((w) => !isStopWord(lang, w)).map((w) => stemOf(lang, w)));
+const stemMatch = (stem, targets) => targets.has(stem) || (stem.length >= 4 && [...targets].some((t) => t.length >= 4 && (t.startsWith(stem) || stem.startsWith(t))));
+
+// colour pairs of one cue: [{ de, sec, color }]
+function cueMarks(deText, secText, lang) {
+  const sec = [...plain(secText).matchAll(WORD_RE)].map((m) => m[0]).map((w) => ({ w, stem: stemOf(lang, w), stop: isStopWord(lang, w) }));
+  const used = new Set(), seen = new Set(), marks = [];
+  for (const w of deWords(deText)) {
+    if (marks.length >= HL_PALETTE.length) break;
+    const low = w.toLowerCase();
+    if (seen.has(low)) continue;
+    const targets = wordCache.get(`${lang}|${low}`);
+    if (!targets || !targets.size) continue;
+    const j = sec.findIndex((t, k) => !used.has(k) && !t.stop && stemMatch(t.stem, targets));
+    if (j < 0) continue;
+    used.add(j); seen.add(low);
+    marks.push({ de: w, sec: sec[j].w, color: HL_PALETTE[marks.length] });
+  }
+  return marks;
+}
+
+// Looks up the translation of every distinct German word that is not known yet, then builds the marks of every cue.
+// `complete` is false when some words are still missing (time ran out / too many); such a result is only cached shortly.
+async function computeMarks(de, second) {
+  const lang = curLang();
+  const all = new Map();
+  de.forEach((d, i) => { if (second[i]) for (const w of deWords(d.text)) all.set(w.toLowerCase(), w); });
+  const missing = [...all.keys()].filter((k) => !wordCache.has(`${lang}|${k}`));
+  const batch = missing.slice(0, HL_MAX_WORDS);
+  if (batch.length) {
+    const lookup = translateTexts(batch).then((tr) => {
+      batch.forEach((w, k) => { if (tr[k]) wordCache.set(`${lang}|${w}`, stemSet(lang, tr[k])); });
+      while (wordCache.size > 30000) wordCache.delete(wordCache.keys().next().value);
+    }).catch((e) => console.error("word lookup failed:", e));
+    await Promise.race([lookup, sleep(HL_BUDGET_MS)]);
+  }
+  const complete = [...all.keys()].every((k) => wordCache.has(`${lang}|${k}`));
+  return { marks: de.map((d, i) => (second[i] ? cueMarks(d.text, second[i], lang) : [])), complete };
+}
+
+// Puts the colour tags into a finished text block. Text and tags are separated first, so a tag is never touched
+// (a translated word like "color" cannot end up inside a <font color=...> tag). Each word is coloured once.
+const escapeRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function paint(text, marks, key) {
+  const list = marks.filter((m) => m[key]);
+  if (!list.length) return text;
+  const colorOf = new Map(list.map((m) => [m[key].toLowerCase(), m.color]));
+  const alt = list.map((m) => escapeRe(m[key])).sort((a, b) => b.length - a.length).join("|");
+  const re = new RegExp(`(?<![\\p{L}\\p{M}])(?:${alt})(?![\\p{L}\\p{M}])`, "giu");
+  const done = new Set();
+  return text.split(/(<[^>]*>)/).map((part) => (part.startsWith("<") ? part : part.replace(re, (w) => {
+    const k = w.toLowerCase();
+    if (done.has(k) || !colorOf.has(k)) return w;
+    done.add(k);
+    return `<font color="${colorOf.get(k)}">${w}</font>`;
+  }))).join("");
+}
+
 // German cue + its own translation, under the timing of `cues` (the German file's own, or re-timed).
-function buildTranslated(cues, second) {
+function buildTranslated(cues, second, marks) {
   return finalize(cues.map((d, i) => {
-    const block = second[i] ? secondBlock(second[i]) : "";
-    return { start: d.start, end: d.end, text: block ? joinLangs(germanBlock(d.text), block) : d.text };
+    let block = second[i] ? secondBlock(second[i]) : "";
+    let g = germanBlock(d.text);
+    const mk = marks && marks[i];
+    if (block && mk && mk.length) { g = paint(g, mk, "de"); block = paint(block, mk, "sec"); }
+    return { start: d.start, end: d.end, text: block ? joinLangs(g, block) : d.text };
   }));
 }
 
@@ -1286,11 +1406,12 @@ async function mySubText(key) {
   return text;
 }
 
-function sendSrt(res, text) {
+function sendSrt(res, text, short) {
   res.statusCode = 200;
   res.setHeader("Content-Type", "application/x-subrip; charset=utf-8");
-  // Cache hard: each real download counts against the daily quota.
-  res.setHeader("Cache-Control", "public, s-maxage=604800, max-age=86400");
+  // Cache hard: each real download counts against the daily quota. A result made while every translator failed
+  // (`short`) is only kept for a minute, so it is not stuck for a week once translating works again.
+  res.setHeader("Cache-Control", short ? "public, s-maxage=60, max-age=60" : "public, s-maxage=604800, max-age=86400");
   res.end(text);
 }
 
@@ -1391,8 +1512,6 @@ module.exports = async (req, res) => {
 
       if (id.startsWith("tt") && process.env.OS_API_KEY) {
         const fileTokens = tokens(extra.filename || "");
-        const wantFiles = SECOND_MODE !== "translate";
-        const none = Promise.resolve([]);
         // normal German files (not necessarily SDH), searched at the same time
         const plainP = cfg.plain > 0
           ? Promise.all([
@@ -1401,86 +1520,90 @@ module.exports = async (req, res) => {
               safe(searchSubdl(type, id, "de", false))
             ])
           : Promise.resolve([[], [], []]);
-        const [deOs, seOs, deWy, seWy, deSd, seSd] = await Promise.all([
+        // Real second-language files for EVERY language of the plan. Even in translate mode: they are the fallback that is
+        // used when every translator is out of quota.
+        const seP = Promise.all(PLAN.map(({ lang }) => Promise.all([
+          safe(searchLang(type, id, extra, lang, SECOND_SDH_ONLY ? "only" : "include")),
+          safe(searchWyzie(type, id, lang, SECOND_SDH_ONLY)),
+          safe(searchSubdl(type, id, lang, SECOND_SDH_ONLY))
+        ])));
+        const [deOs, deWy, deSd] = await Promise.all([
           safe(searchLang(type, id, extra, "de", "only", { ai_translated: "exclude", machine_translated: "exclude" })),
-          wantFiles ? safe(searchLang(type, id, extra, SECOND_LANG, SECOND_SDH_ONLY ? "only" : "include")) : none,
           safe(searchWyzie(type, id, "de", true)),
-          wantFiles ? safe(searchWyzie(type, id, SECOND_LANG, SECOND_SDH_ONLY)) : none,
-          safe(searchSubdl(type, id, "de", true)),
-          wantFiles ? safe(searchSubdl(type, id, SECOND_LANG, SECOND_SDH_ONLY)) : none
+          safe(searchSubdl(type, id, "de", true))
         ]);
         const de = rank([...deOs, ...deWy, ...deSd], fileTokens, scoreDe);
         const [pOs, pWy, pSd] = await plainP;
         const sdhRefs = new Set(de.map((c) => c.ref));
         const plainDe = rank([...pOs, ...pWy, ...pSd].filter((c) => !sdhRefs.has(c.ref)), fileTokens, scoreDe)
           .slice(0, cfg.plain).map((c) => ({ ...c, plain: true }));
-        const se = rank([...seOs, ...seWy, ...seSd], fileTokens, scoreSecond);
+        const seByLang = (await seP).map(([o, w, sd]) => rank([...o, ...w, ...sd], fileTokens, scoreSecond));
 
         // up to two other German SDH files travel along in the link (~g<ref>): if the chosen file turns out not to
         // contain real SDH information, the next one is used
         const alts = (i) => de.filter((_, k) => k !== i).slice(0, 2).map((c) => "~g" + c.ref).join("");
-        // translated option: needs only the German file; real files are the fallback if translating fails
-        const trOpt = (i) => ({
-          de: de[i], kind: "translated",
-          key: `tr-${shortId(de[i].ref)}`,
-          path: `tr/${de[i].ref}${alts(i)}${se.slice(0, FALLBACK_FILES + 1).map((c) => "~" + c.ref).join("")}`
-        });
-        // translated + re-timed to the best-rated real file (needs a real file to anchor to)
-        const anchOpt = (i) => ({
-          de: de[i], kind: "retimed",
-          key: `tra-${shortId(de[i].ref)}-${shortId(se[0].ref)}`,
-          path: `tra/${de[i].ref}${alts(i)}${se.slice(0, FALLBACK_FILES + 1).map((c) => "~" + c.ref).join("")}`
-        });
-        // real-file option: the j-th best file first, the others as fallbacks
-        const fileOpt = (i, j) => {
-          const others = se.map((_, k) => k).filter((k) => k !== j).slice(0, FALLBACK_FILES);
-          return {
-            de: de[i], kind: "real-file",
-            key: `f-${shortId(de[i].ref)}-${shortId(se[j].ref)}`,
-            path: `dual/${de[i].ref}${alts(i)}~${[se[j].ref, ...others.map((k) => se[k].ref)].join("~")}`
-          };
-        };
+        const fb = (se) => se.slice(0, FALLBACK_FILES + 1).map((c) => "~" + c.ref).join("");
 
-        const opts = [];
-        if (SECOND_MODE === "translate") {
-          for (let i = 0; i < DUAL_OPTIONS; i++) if (de[i]) opts.push(trOpt(i));
-        } else if (SECOND_MODE === "files") {
-          [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0], [0, 2]]
-            .filter(([i, j]) => de[i] && se[j]).slice(0, DUAL_OPTIONS)
-            .forEach(([i, j]) => opts.push(fileOpt(i, j)));
-        } else {
-          // both: 1 = translation re-timed to the best-rated real file, 2 = that real file under the German,
-          //       3 = translation with the German file's own timing. No real file at all: 3 translated options.
-          if (de[0] && se[0]) {
+        // The options of ONE second language (`se` = its real files, `count` = how many entries).
+        const buildOpts = (se, count) => {
+          // translated option: needs only the German file; real files are the fallback if translating fails
+          const trOpt = (i) => ({ de: de[i], kind: "translated", key: `tr-${shortId(de[i].ref)}`, path: `tr/${de[i].ref}${alts(i)}${fb(se)}` });
+          // translated + re-timed to the best-rated real file (needs a real file to anchor to)
+          const anchOpt = (i) => ({ de: de[i], kind: "retimed", key: `tra-${shortId(de[i].ref)}-${shortId(se[0].ref)}`, path: `tra/${de[i].ref}${alts(i)}${fb(se)}` });
+          // real-file option: the j-th best file first, the others as fallbacks
+          const fileOpt = (i, j) => {
+            const others = se.map((_, k) => k).filter((k) => k !== j).slice(0, FALLBACK_FILES);
+            return {
+              de: de[i], kind: "real-file",
+              key: `f-${shortId(de[i].ref)}-${shortId(se[j].ref)}`,
+              path: `dual/${de[i].ref}${alts(i)}~${[se[j].ref, ...others.map((k) => se[k].ref)].join("~")}`
+            };
+          };
+          const opts = [];
+          if (SECOND_MODE === "translate") {
+            for (let i = 0; i < count; i++) if (de[i]) opts.push(trOpt(i));
+          } else if (SECOND_MODE === "files") {
+            [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0], [0, 2]]
+              .filter(([i, j]) => de[i] && se[j]).slice(0, count)
+              .forEach(([i, j]) => opts.push(fileOpt(i, j)));
+          } else if (de[0] && se[0]) {
+            // both: 1 = translation re-timed to the best-rated real file, 2 = that real file under the German,
+            //       3 = translation with the German file's own timing. No real file at all: translated options.
             opts.push(anchOpt(0), fileOpt(0, 0), trOpt(0));
           } else {
-            for (let i = 0; i < DUAL_OPTIONS; i++) if (de[i]) opts.push(trOpt(i));
+            for (let i = 0; i < count; i++) if (de[i]) opts.push(trOpt(i));
           }
-        }
-        // The id is what Nuvio shows under "Allemand": make it say which file this is.
+          return opts.slice(0, count);
+        };
+
+        // The id is what Nuvio shows under "Allemand": make it say which language and file this is.
         const SRC = { os: "OpenSubtitles", wyzie: "Wyzie", subdl: "SubDL" };
-        const labelOf = (o, n, extraTag) =>
-          `${n + 1}-${SRC[o.de.source] || o.de.source}${o.de.hashMatch ? "-exact-match" : ""}-${o.kind}${o.de.plain ? "-noSDH" : ""}${extraTag || ""}-${shortId(o.key).slice(0, 4)}`;
-        opts.slice(0, DUAL_OPTIONS).forEach((o, n) => {
-          subtitles.push({ id: labelOf(o, n), url: `${base}/${o.path}.v${CACHE_V}.srt`, lang: "ger" });
+        const labelOf = (o, n, lang, extraTag) =>
+          `${n + 1}-${lang.toUpperCase()}-${SRC[o.de.source] || o.de.source}${o.de.hashMatch ? "-exact-match" : ""}-${o.kind}${o.de.plain ? "-noSDH" : ""}${extraTag || ""}-${shortId(o.key).slice(0, 4)}`;
+        // entries of the primary language use the install link as it is; the others carry their language in the link
+        const urlRoot = (li) => (li === 0 ? base : `${root}/${cfgSegFrom({ ...installOver, lang: li })}`);
+
+        let primaryOpts = [];
+        PLAN.forEach(({ lang, count }, li) => {
+          const opts = buildOpts(seByLang[li], count);
+          if (li === 0) primaryOpts = opts;
+          opts.forEach((o) => {
+            subtitles.push({ id: labelOf(o, subtitles.length, lang), url: `${urlRoot(li)}/${o.path}.v${CACHE_V}.srt`, lang: "ger" });
+          });
         });
-        // the normal German files: translated like the others, labelled noSDH (no alternates, no SDH check needed)
+        // the normal German files: translated like the others (primary language), labelled noSDH
         plainDe.forEach((c) => {
-          const o = {
-            de: c, kind: "translated",
-            key: `tr-${shortId(c.ref)}`,
-            path: `tr/${c.ref}${se.slice(0, FALLBACK_FILES + 1).map((x) => "~" + x.ref).join("")}`
-          };
-          subtitles.push({ id: labelOf(o, subtitles.length), url: `${base}/${o.path}.v${CACHE_V}.srt`, lang: "ger" });
+          const o = { de: c, kind: "translated", key: `tr-${shortId(c.ref)}`, path: `tr/${c.ref}${fb(seByLang[0])}` };
+          subtitles.push({ id: labelOf(o, subtitles.length, LANGS[0]), url: `${base}/${o.path}.v${CACHE_V}.srt`, lang: "ger" });
         });
         // Two extra entries: the best file again, with its times stretched. For a delay that GROWS over the film (a fixed
         // delay cannot fix that): "early-drift" = text gets earlier and earlier, "late-drift" = later and later.
-        if (DRIFT_VARIANTS && opts[0]) {
+        if (DRIFT_VARIANTS && primaryOpts[0]) {
           [["early-drift", 1.04271], ["late-drift", 0.95904]].forEach(([tag, ratio]) => {
             const seg = cfgSegFrom({ ...installOver, ratio });
             subtitles.push({
-              id: labelOf(opts[0], subtitles.length, `-${tag}`),
-              url: `${root}/${seg}/${opts[0].path}.v${CACHE_V}.srt`,
+              id: labelOf(primaryOpts[0], subtitles.length, LANGS[0], `-${tag}`),
+              url: `${root}/${seg}/${primaryOpts[0].path}.v${CACHE_V}.srt`,
               lang: "ger"
             });
           });
@@ -1493,17 +1616,20 @@ module.exports = async (req, res) => {
       return sendJson(res, 200, { subtitles }, MY_REPO ? "public, s-maxage=60" : "public, s-maxage=3600");
     }
 
-    // /trtest : does translating work from this server? Tries every translator on two sentences (no keys are shown).
+    // /trtest  or  /trtest/ar : does translating work from this server (for that language)? Tries every translator on two sentences.
     if (parts[0] === "trtest") {
+      const li = Math.max(0, LANGS.indexOf(String(parts[1] || "").toLowerCase()));
       const sample = ["Das stimmt nicht.", "Wo bist du gewesen?"];
       const out = {};
-      for (const p of TR_PROVIDERS) {
-        if (p.on && !p.on()) { out[p.name] = "not used (no key)"; continue; }
-        const t0 = Date.now();
-        try { out[p.name] = { ok: true, ms: Date.now() - t0, result: await p.run(sample) }; out[p.name].ms = Date.now() - t0; }
-        catch (e) { out[p.name] = { ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 200) }; }
-      }
-      return sendJson(res, 200, { secondLang: SECOND_LANG, lastUsed: trUsed, skippedNow: Object.keys(trBad).filter((k) => trBad[k] > Date.now()), lastErrors: trLast, test: out }, "no-store");
+      await cfgStore.run({ ...cfg, lang: li }, async () => {
+        for (const p of TR_PROVIDERS) {
+          if (p.on && !p.on()) { out[p.name] = "not used (no key)"; continue; }
+          const t0 = Date.now();
+          try { out[p.name] = { ok: true, ms: Date.now() - t0, result: await p.run(sample) }; out[p.name].ms = Date.now() - t0; }
+          catch (e) { out[p.name] = { ok: false, ms: Date.now() - t0, error: String((e && e.message) || e).slice(0, 200) }; }
+        }
+      });
+      return sendJson(res, 200, { language: LANGS[li], languages: LANGS, lastUsed: trUsed, skippedNow: Object.keys(trBad).filter((k) => trBad[k] > Date.now()), lastErrors: trLast, test: out }, "no-store");
     }
 
     // /recent : the last subtitle requests this addon got (id and file name the player sent). For finding the right id.
@@ -1557,20 +1683,32 @@ module.exports = async (req, res) => {
       if (!de.length) return sendSrt(res, deText);
 
       let out = null;
+      let degraded = false;   // translating failed, so this is the real-file fallback (or German only)
       if (parts[0] !== "dual") {
         const deT = splitCues(de);   // one speaker / sentence per subtitle, each with its own translation
         const second = await getTranslations(deRef, deT);
         if (second) {
           const al = parts[0] === "tra" ? await anchorMap(de, refs) : null;
-          out = buildTranslated(al ? shift(deT, al) : deT, second);
+          let marks = null;
+          if (cfg.hl) {
+            const hm = await computeMarks(deT, second);
+            marks = hm.marks;
+            if (!hm.complete) degraded = true;   // some word lookups missing: short cache, it gets better on the next request
+          }
+          out = buildTranslated(al ? shift(deT, al) : deT, second, marks);
+        } else {
+          degraded = true;
+          console.error(`every translator failed (${curLang()}): using the real ${curLang()} files (${refs.length}) as fallback`);
         }
       }
       if (!out) out = await buildWithFiles(de, refs, parts[0] !== "tr" && ANCHOR_SECOND);
       out = out || germanOnly(de);
       if (notSdh) out = withNotice(out);
-      outCache.set(cacheKey, out);
-      if (outCache.size > 30) outCache.delete(outCache.keys().next().value);
-      return sendSrt(res, out);
+      if (!degraded) {
+        outCache.set(cacheKey, out);
+        if (outCache.size > 30) outCache.delete(outCache.keys().next().value);
+      }
+      return sendSrt(res, out, degraded);
     }
 
     res.statusCode = 404;
