@@ -29,7 +29,8 @@
 //           PLAIN_OPTIONS (default 2, 0-5): how many normal non-SDH German subtitles are listed after the SDH ones, labelled "noSDH"
 //           MY_SUBS_REPO (optional): "user/repo": list your own transcripts (my-subtitles/<id>.srt) first as "My-transcript"
 //           SDH_CHECK=0 (optional): do not check that the German file really contains sound descriptions
-//           HIGHLIGHT=1 (or /s_hl1/ in the link): a German word and its translation get the same colour. HL_COLORS, HL_BUDGET_MS
+//           HIGHLIGHT=1|2|3 (or /s_hl1/ in the link): matching words get the same colour (1), the same small number (2) or both (3).
+//                        Every language also gets one "-match" entry in the list (colour + number); HL_ENTRIES=0 hides them. HL_COLORS, HL_BUDGET_MS
 //           SECOND_COLOR, FONT_FACE, ALIGN_SECOND=0 (optional look & feel)
 //
 // Settings WITHOUT redeploying: put them in the install link, e.g.
@@ -45,7 +46,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const zlib = require("zlib");
 
-const UA = "NuvioSdhDe v2.15.0";
+const UA = "NuvioSdhDe v2.16.0";
 const API_DEFAULT = "https://api.opensubtitles.com/api/v1";
 const WYZIE_DEFAULT = "https://sub.wyzie.io";
 const SUBDL_API = "https://api.subdl.com/api/v1/subtitles";
@@ -89,7 +90,7 @@ const OTHER_SOURCE_PENALTY = 10;   // Wyzie / SubDL files carry no ratings, so t
 const SYNC_OFFSET_MS = Number(process.env.SYNC_OFFSET_MS) || 0;
 // Stretch all times (drift that grows over the film): 25 -> 23.976 fps = 1.04271, 23.976 -> 25 = 0.95904.
 const SYNC_RATIO = Number(process.env.SYNC_RATIO) || 1;
-const CACHE_V = "23";              // bump to force players/CDN to re-fetch subtitle files
+const CACHE_V = "24";              // bump to force players/CDN to re-fetch subtitle files
 const LEAD_MS = process.env.LEAD_MS === undefined ? 350 : Number(process.env.LEAD_MS) || 0;   // show each cue this much BEFORE its start
 const LINE_MAX = Number(process.env.LINE_MAX) || 84;   // one line per language up to this many characters (about 95 % of the picture width); longer ones are broken in two. Lower it if your player wraps lines early.
 // a cue of at most this many words that continues the previous (unfinished) sentence is merged into it; 0 = off
@@ -110,8 +111,9 @@ const DEFAULT_CFG = {
   sdh: process.env.KEEP_SDH === "0" ? 0 : 1,
   split: process.env.SPLIT === undefined ? 2 : Math.min(2, Math.max(0, Math.round(Number(process.env.SPLIT)) || 0)),
   sdhcheck: process.env.SDH_CHECK === "0" ? 0 : 1,
-  // hl=1: a German word and its translation get the same colour (needs one extra translation of every distinct German word)
-  hl: process.env.HIGHLIGHT === "1" ? 1 : 0,
+  // hl: a German word and its translation get the same colour (1), the same small number (2), or both (3).
+  // Needs one extra translation of every distinct German word.
+  hl: Math.min(3, Math.max(0, Math.round(Number(process.env.HIGHLIGHT)) || 0)),
   lang: 0,   // index into LANGS: which second language THIS request is about (the install link never sets it; entries do)
   // plain = how many NORMAL (non-SDH) German subtitles are listed after the SDH ones, labelled "noSDH" (0 = none)
   plain: process.env.PLAIN_OPTIONS === undefined ? 2 : Math.min(5, Math.max(0, Math.round(Number(process.env.PLAIN_OPTIONS)) || 0))
@@ -119,7 +121,7 @@ const DEFAULT_CFG = {
 const CFG_LIMITS = {
   read: [0, 300], min: [0, 8000], max: [1000, 20000], lead: [0, 2000],
   off: [-60000, 60000], ratio: [0.9, 1.1], pad: [0, 3000], bridge: [0, 3000],
-  sdh: [0, 1], split: [0, 2], sdhcheck: [0, 1], plain: [0, 5], hl: [0, 1], lang: [0, LANGS.length - 1]
+  sdh: [0, 1], split: [0, 2], sdhcheck: [0, 1], plain: [0, 5], hl: [0, 3], lang: [0, LANGS.length - 1]
 };
 // A file name that says SDH / HoH / hearing impaired (used when a source cannot tell us the flag).
 const SDH_NAME = /(^|[^a-z0-9])(sdh|hoh|hearing[ ._-]?impaired)([^a-z0-9]|$)/i;
@@ -148,7 +150,7 @@ const wyzieBase = process.env.WYZIE_BASE || WYZIE_DEFAULT;
 
 const MANIFEST = {
   id: "community.opensubtitles.sdh.de",
-  version: "2.15.0",
+  version: "2.16.0",
   name: `German SDH + ${LANGS.map((l) => l.toUpperCase()).join("/")} (dual)`,
   description: `German SDH (spoken words) on top, ${LANGS.map((l) => l.toUpperCase()).join(" or ")} underneath, in one subtitle. Sources: OpenSubtitles, Wyzie, SubDL.`,
   resources: ["subtitles"],
@@ -1225,6 +1227,7 @@ async function getTranslations(deRef, de) {
 // memory), then each cue looks for that word in the translated sentence. A word found there gets a colour on both sides.
 // Function words ("der", "ist", "the", ...) are skipped, at most one colour per word and 6 colours per cue.
 const HL_PALETTE = (process.env.HL_COLORS || "#FFD54F,#4FC3F7,#81C784,#F48FB1,#CE93D8,#FF8A65").split(",").map((x) => x.trim()).filter(Boolean);
+const HL_ENTRIES = process.env.HL_ENTRIES !== "0";   // one "-match" entry per language in the list (HL_ENTRIES=0 hides them)
 const HL_BUDGET_MS = Number(process.env.HL_BUDGET_MS) || 6000;   // longest wait for the word lookups of ONE request
 const HL_MAX_WORDS = Number(process.env.HL_MAX_WORDS) || 2500;   // most new words looked up per request (the rest on later requests)
 const WORD_RE = /[\p{L}\p{M}]+(?:['\u2019-][\p{L}\p{M}]+)*/gu;
@@ -1271,7 +1274,7 @@ function cueMarks(deText, secText, lang) {
     const j = sec.findIndex((t, k) => !used.has(k) && !t.stop && stemMatch(t.stem, targets));
     if (j < 0) continue;
     used.add(j); seen.add(low);
-    marks.push({ de: w, sec: sec[j].w, color: HL_PALETTE[marks.length] });
+    marks.push({ de: w, sec: sec[j].w, color: HL_PALETTE[marks.length], n: marks.length + 1 });
   }
   return marks;
 }
@@ -1298,10 +1301,12 @@ async function computeMarks(de, second) {
 // Puts the colour tags into a finished text block. Text and tags are separated first, so a tag is never touched
 // (a translated word like "color" cannot end up inside a <font color=...> tag). Each word is coloured once.
 const escapeRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-function paint(text, marks, key) {
+const SUP = ["\u00B9", "\u00B2", "\u00B3", "\u2074", "\u2075", "\u2076"];   // small numbers ¹ ² ³ ⁴ ⁵ ⁶ (work in every player)
+function paint(text, marks, key, style) {
   const list = marks.filter((m) => m[key]);
   if (!list.length) return text;
-  const colorOf = new Map(list.map((m) => [m[key].toLowerCase(), m.color]));
+  const byWord = new Map(list.map((m) => [m[key].toLowerCase(), m]));
+  const colorOf = byWord;
   const alt = list.map((m) => escapeRe(m[key])).sort((a, b) => b.length - a.length).join("|");
   const re = new RegExp(`(?<![\\p{L}\\p{M}])(?:${alt})(?![\\p{L}\\p{M}])`, "giu");
   const done = new Set();
@@ -1309,7 +1314,9 @@ function paint(text, marks, key) {
     const k = w.toLowerCase();
     if (done.has(k) || !colorOf.has(k)) return w;
     done.add(k);
-    return `<font color="${colorOf.get(k)}">${w}</font>`;
+    const m = byWord.get(k);
+    const shown = style & 2 ? w + SUP[m.n - 1] : w;
+    return style & 1 ? `<font color="${m.color}">${shown}</font>` : shown;
   }))).join("");
 }
 
@@ -1319,7 +1326,7 @@ function buildTranslated(cues, second, marks) {
     let block = second[i] ? secondBlock(second[i]) : "";
     let g = germanBlock(d.text);
     const mk = marks && marks[i];
-    if (block && mk && mk.length) { g = paint(g, mk, "de"); block = paint(block, mk, "sec"); }
+    if (block && mk && mk.length) { const st = currentCfg().hl; g = paint(g, mk, "de", st); block = paint(block, mk, "sec", st); }
     return { start: d.start, end: d.end, text: block ? joinLangs(g, block) : d.text };
   }));
 }
@@ -1590,6 +1597,17 @@ module.exports = async (req, res) => {
           opts.forEach((o) => {
             subtitles.push({ id: labelOf(o, subtitles.length, lang), url: `${urlRoot(li)}/${o.path}.v${CACHE_V}.srt`, lang: "ger" });
           });
+          // one more entry per language: the best option again with matching words marked (same colour AND same small number),
+          // so the colours can be tried without changing the install link
+          if (HL_ENTRIES && opts[0] && SECOND_MODE !== "files") {
+            const o = opts[0];
+            const over = { ...installOver, hl: 3, ...(li ? { lang: li } : {}) };
+            subtitles.push({
+              id: labelOf(o, subtitles.length, lang, "-match"),
+              url: `${root}/${cfgSegFrom(over)}/${o.path}.v${CACHE_V}.srt`,
+              lang: "ger"
+            });
+          }
         });
         // the normal German files: translated like the others (primary language), labelled noSDH
         plainDe.forEach((c) => {
