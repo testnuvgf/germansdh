@@ -46,7 +46,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const zlib = require("zlib");
 
-const UA = "NuvioSdhDe v2.16.0";
+const UA = "NuvioSdhDe v2.16.1";
 const API_DEFAULT = "https://api.opensubtitles.com/api/v1";
 const WYZIE_DEFAULT = "https://sub.wyzie.io";
 const SUBDL_API = "https://api.subdl.com/api/v1/subtitles";
@@ -150,7 +150,7 @@ const wyzieBase = process.env.WYZIE_BASE || WYZIE_DEFAULT;
 
 const MANIFEST = {
   id: "community.opensubtitles.sdh.de",
-  version: "2.16.0",
+  version: "2.16.1",
   name: `German SDH + ${LANGS.map((l) => l.toUpperCase()).join("/")} (dual)`,
   description: `German SDH (spoken words) on top, ${LANGS.map((l) => l.toUpperCase()).join(" or ")} underneath, in one subtitle. Sources: OpenSubtitles, Wyzie, SubDL.`,
   resources: ["subtitles"],
@@ -1035,12 +1035,18 @@ async function deeplChunk(chunk) {
   const key = process.env.DEEPL_KEY;
   const host = key.endsWith(":fx") ? "https://api-free.deepl.com" : "https://api.deepl.com";
   const target = curLang() === "en" ? "EN-US" : curLang().toUpperCase();
-  const r = await fetch(`${host}/v2/translate`, {
-    method: "POST",
-    headers: { Authorization: `DeepL-Auth-Key ${key}`, "Content-Type": "application/json", "User-Agent": UA },
-    body: JSON.stringify({ text: chunk, source_lang: "DE", target_lang: target }),
-    signal: AbortSignal.timeout(20000)
-  });
+  let r;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    r = await fetch(`${host}/v2/translate`, {
+      method: "POST",
+      headers: { Authorization: `DeepL-Auth-Key ${key}`, "Content-Type": "application/json", "User-Agent": UA },
+      body: JSON.stringify({ text: chunk, source_lang: "DE", target_lang: target }),
+      signal: AbortSignal.timeout(20000)
+    });
+    // 429 = too many requests at once, 503 = busy: wait a moment and ask again instead of giving DeepL up
+    if ((r.status === 429 || r.status === 503) && attempt < 2) { await sleep(600 * (attempt + 1)); continue; }
+    break;
+  }
   if (!r.ok) throw new Error(`deepl failed: ${r.status}`);
   const j = await r.json();
   return (j.translations || []).map((t) => t.text);
@@ -1102,14 +1108,17 @@ const TR_PROVIDERS = [
   { name: "deepl", on: () => !!process.env.DEEPL_KEY, run: deeplChunk },
   { name: "azure", on: () => !!process.env.AZURE_TRANSLATOR_KEY, run: azureChunk },
   { name: "google", run: googleChunk },     // free web endpoint: usually refuses Vercel's IPs (429), kept as a cheap try
-  { name: "mymemory", run: myMemoryChunk }
+  { name: "mymemory", noBulk: true, run: myMemoryChunk }   // one request per line: fine for a few sentences, not for word lists
 ];
 const trBad = {};       // provider -> skip until (ms)
 const trLast = {};      // provider -> last error text (shown by /trtest)
 let trUsed = null;      // provider that translated last
-async function translateChunk(lines) {
+// soft = a side job (word lookups for the colours): gentle providers only, and a failure there never makes a
+// translator "bad" for the real subtitle translation.
+async function translateChunk(lines, soft) {
   for (const p of TR_PROVIDERS) {
     if (p.on && !p.on()) continue;
+    if (soft && p.noBulk) continue;
     if ((trBad[p.name] || 0) > Date.now()) continue;
     try {
       const r = await p.run(lines);
@@ -1118,6 +1127,7 @@ async function translateChunk(lines) {
       return r;
     } catch (e) {
       trLast[p.name] = String((e && e.message) || e).slice(0, 160);
+      if (soft) continue;
       trBad[p.name] = Date.now() + (Number(process.env.TR_SKIP_SECONDS) || 180) * 1000;   // skipped for 3 minutes by default
       console.error(`translator ${p.name} failed:`, trLast[p.name]);
     }
@@ -1126,7 +1136,7 @@ async function translateChunk(lines) {
 }
 
 // texts[i] -> translated text (or "" when it could not be translated)
-async function translateTexts(texts) {
+async function translateTexts(texts, opt = {}) {
   const idx = texts.map((t, i) => (t ? i : -1)).filter((i) => i >= 0);
   const chunks = [];
   let cur = [], size = 0;
@@ -1139,7 +1149,7 @@ async function translateTexts(texts) {
   }
   if (cur.length) chunks.push(cur);
 
-  const res = await pool(chunks, 6, async (ids) => translateChunk(ids.map((i) => texts[i])));
+  const res = await pool(chunks, opt.concurrency || 6, async (ids) => translateChunk(ids.map((i) => texts[i]), opt.soft));
   const out = texts.map(() => "");
   chunks.forEach((ids, c) => ids.forEach((i, k) => { out[i] = (res[c] && res[c][k]) || ""; }));
   return out;
@@ -1288,7 +1298,9 @@ async function computeMarks(de, second) {
   const missing = [...all.keys()].filter((k) => !wordCache.has(`${lang}|${k}`));
   const batch = missing.slice(0, HL_MAX_WORDS);
   if (batch.length) {
-    const lookup = translateTexts(batch).then((tr) => {
+    const lookup = translateTexts(batch, { concurrency: 2, soft: true }).then((tr) => {
+      const got = tr.filter(Boolean).length;
+      console.log(`word colours (${lang}): ${got}/${batch.length} words translated`);
       batch.forEach((w, k) => { if (tr[k]) wordCache.set(`${lang}|${w}`, stemSet(lang, tr[k])); });
       while (wordCache.size > 30000) wordCache.delete(wordCache.keys().next().value);
     }).catch((e) => console.error("word lookup failed:", e));
@@ -1648,6 +1660,29 @@ module.exports = async (req, res) => {
         }
       });
       return sendJson(res, 200, { language: LANGS[li], languages: LANGS, lastUsed: trUsed, skippedNow: Object.keys(trBad).filter((k) => trBad[k] > Date.now()), lastErrors: trLast, test: out }, "no-store");
+    }
+
+    // /hltest  or  /hltest/ar : does the word-colour feature work on this server, with the real translators? Shows the
+    // translation of a few words, the matched pairs and the finished subtitle text.
+    if (parts[0] === "hltest") {
+      const li = Math.max(0, LANGS.indexOf(String(parts[1] || "").toLowerCase()));
+      const sample = ["Das Haus kommt heute.", "Der Mann geht heute nach Hause.", "Wir haben keine Zeit mehr."];
+      const body = await cfgStore.run({ ...cfg, lang: li, hl: 3 }, async () => {
+        const cuesS = sample.map((text) => ({ text }));
+        const second = await translateTexts(sample);
+        const hm = await computeMarks(cuesS, second);
+        const lang = curLang();
+        const words = {};
+        for (const t of sample) for (const w of deWords(t)) { const st = wordCache.get(`${lang}|${w.toLowerCase()}`); words[w] = st ? [...st] : "(no translation)"; }
+        return {
+          language: lang, translatorUsed: trUsed, sentencesTranslated: second, wordLookupComplete: hm.complete,
+          wordTranslations: words,
+          pairs: hm.marks.map((m) => m.map((x) => `${x.n}: ${x.de} = ${x.sec} ${x.color}`)),
+          rendered: cuesS.map((c, i) => (second[i] ? joinLangs(paint(germanBlock(c.text), hm.marks[i], "de", 3), paint(secondBlock(second[i]), hm.marks[i], "sec", 3)) : null)),
+          errors: trLast
+        };
+      });
+      return sendJson(res, 200, body, "no-store");
     }
 
     // /recent : the last subtitle requests this addon got (id and file name the player sent). For finding the right id.
