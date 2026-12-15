@@ -46,7 +46,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const zlib = require("zlib");
 
-const UA = "NuvioSdhDe v2.16.1";
+const UA = "NuvioSdhDe v2.17.1";
 const API_DEFAULT = "https://api.opensubtitles.com/api/v1";
 const WYZIE_DEFAULT = "https://sub.wyzie.io";
 const SUBDL_API = "https://api.subdl.com/api/v1/subtitles";
@@ -90,7 +90,7 @@ const OTHER_SOURCE_PENALTY = 10;   // Wyzie / SubDL files carry no ratings, so t
 const SYNC_OFFSET_MS = Number(process.env.SYNC_OFFSET_MS) || 0;
 // Stretch all times (drift that grows over the film): 25 -> 23.976 fps = 1.04271, 23.976 -> 25 = 0.95904.
 const SYNC_RATIO = Number(process.env.SYNC_RATIO) || 1;
-const CACHE_V = "24";              // bump to force players/CDN to re-fetch subtitle files
+const CACHE_V = "25";              // bump to force players/CDN to re-fetch subtitle files
 const LEAD_MS = process.env.LEAD_MS === undefined ? 350 : Number(process.env.LEAD_MS) || 0;   // show each cue this much BEFORE its start
 const LINE_MAX = Number(process.env.LINE_MAX) || 84;   // one line per language up to this many characters (about 95 % of the picture width); longer ones are broken in two. Lower it if your player wraps lines early.
 // a cue of at most this many words that continues the previous (unfinished) sentence is merged into it; 0 = off
@@ -150,7 +150,7 @@ const wyzieBase = process.env.WYZIE_BASE || WYZIE_DEFAULT;
 
 const MANIFEST = {
   id: "community.opensubtitles.sdh.de",
-  version: "2.16.1",
+  version: "2.17.1",
   name: `German SDH + ${LANGS.map((l) => l.toUpperCase()).join("/")} (dual)`,
   description: `German SDH (spoken words) on top, ${LANGS.map((l) => l.toUpperCase()).join(" or ")} underneath, in one subtitle. Sources: OpenSubtitles, Wyzie, SubDL.`,
   resources: ["subtitles"],
@@ -1261,6 +1261,18 @@ function stemOf(lang, w) {
   if (x.length > 4) x = lang === "en" ? x.replace(/(ing|ed|es|s|ly)$/, "") : x.replace(/(es|s|x)$/, "");
   return x;
 }
+// every plausible base form of a word (the word itself too): "going" -> going, go; "goes" -> goes, go; "houses" -> houses, house
+function formsOf(lang, w) {
+  const out = new Set([stemOf(lang, w)]);
+  const x = lang === "ar" ? normAr(w.toLowerCase()) : w.toLowerCase();
+  out.add(x);
+  if (lang !== "ar") {
+    for (const sfx of ["ing", "es", "ed", "s", "d", "ly", "er", "en", "n", "e"]) {
+      if (x.endsWith(sfx) && x.length - sfx.length >= 2) out.add(x.slice(0, -sfx.length));
+    }
+  }
+  return out;
+}
 const isStopWord = (lang, w) => {
   const x = lang === "ar" ? stemOf("ar", w) : w.toLowerCase();
   return lang === "en" ? EN_STOP.has(x) : lang === "ar" ? AR_STOP.has(x) || AR_STOP.has(normAr(w)) : false;
@@ -1268,23 +1280,33 @@ const isStopWord = (lang, w) => {
 const deWords = (text) => [...plain(text).matchAll(WORD_RE)].map((m) => m[0]).filter((w) => w.length >= 3 && !DE_STOP.has(w.toLowerCase()));
 
 const wordCache = new Map();   // `${lang}|${german word, lower case}` -> Set of stems of its translation
-const stemSet = (lang, str) => new Set([...String(str).matchAll(WORD_RE)].map((m) => m[0]).filter((w) => !isStopWord(lang, w)).map((w) => stemOf(lang, w)));
-const stemMatch = (stem, targets) => targets.has(stem) || (stem.length >= 4 && [...targets].some((t) => t.length >= 4 && (t.startsWith(stem) || stem.startsWith(t))));
+const stemSet = (lang, str) => {
+  const out = new Set();
+  for (const m of String(str).matchAll(WORD_RE)) if (!isStopWord(lang, m[0])) for (const f of formsOf(lang, m[0])) out.add(f);
+  return out;
+};
+const stemMatch = (forms, targets) => [...forms].some((f) => targets.has(f)) ||
+  [...forms].some((f) => f.length >= 4 && [...targets].some((t) => t.length >= 4 && (t.startsWith(f) || f.startsWith(t))));
+// the same word always gets the same colour (unless that colour is already taken inside this subtitle)
+const hashStr = (str) => { let h = 5381; for (const ch of str) h = ((h << 5) + h + ch.codePointAt(0)) >>> 0; return h; };
 
 // colour pairs of one cue: [{ de, sec, color }]
 function cueMarks(deText, secText, lang) {
-  const sec = [...plain(secText).matchAll(WORD_RE)].map((m) => m[0]).map((w) => ({ w, stem: stemOf(lang, w), stop: isStopWord(lang, w) }));
-  const used = new Set(), seen = new Set(), marks = [];
+  const sec = [...plain(secText).matchAll(WORD_RE)].map((m) => m[0]).map((w) => ({ w, forms: formsOf(lang, w), stop: isStopWord(lang, w) }));
+  const used = new Set(), seen = new Set(), marks = [], taken = new Set();
   for (const w of deWords(deText)) {
     if (marks.length >= HL_PALETTE.length) break;
     const low = w.toLowerCase();
     if (seen.has(low)) continue;
     const targets = wordCache.get(`${lang}|${low}`);
     if (!targets || !targets.size) continue;
-    const j = sec.findIndex((t, k) => !used.has(k) && !t.stop && stemMatch(t.stem, targets));
+    const j = sec.findIndex((t, k) => !used.has(k) && !t.stop && stemMatch(t.forms, targets));
     if (j < 0) continue;
     used.add(j); seen.add(low);
-    marks.push({ de: w, sec: sec[j].w, color: HL_PALETTE[marks.length], n: marks.length + 1 });
+    let ci = hashStr(low) % HL_PALETTE.length;
+    while (taken.has(ci)) ci = (ci + 1) % HL_PALETTE.length;
+    taken.add(ci);
+    marks.push({ de: w, sec: sec[j].w, color: HL_PALETTE[ci], n: marks.length + 1 });
   }
   return marks;
 }
@@ -1597,8 +1619,9 @@ module.exports = async (req, res) => {
 
         // The id is what Nuvio shows under "Allemand": make it say which language and file this is.
         const SRC = { os: "OpenSubtitles", wyzie: "Wyzie", subdl: "SubDL" };
+        const LANG_NAME = { en: "ENGLISH", ar: "ARABIC", fr: "FRENCH", es: "SPANISH", tr: "TURKISH", it: "ITALIAN", pt: "PORTUGUESE", ru: "RUSSIAN" };
         const labelOf = (o, n, lang, extraTag) =>
-          `${n + 1}-${lang.toUpperCase()}-${SRC[o.de.source] || o.de.source}${o.de.hashMatch ? "-exact-match" : ""}-${o.kind}${o.de.plain ? "-noSDH" : ""}${extraTag || ""}-${shortId(o.key).slice(0, 4)}`;
+          `${LANG_NAME[lang] || lang.toUpperCase()}-${n + 1}-${SRC[o.de.source] || o.de.source}${o.de.hashMatch ? "-exact-match" : ""}-${o.kind}${o.de.plain ? "-noSDH" : ""}${extraTag || ""}-${shortId(o.key).slice(0, 4)}`;
         // entries of the primary language use the install link as it is; the others carry their language in the link
         const urlRoot = (li) => (li === 0 ? base : `${root}/${cfgSegFrom({ ...installOver, lang: li })}`);
 
